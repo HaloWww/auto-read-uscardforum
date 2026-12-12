@@ -2,7 +2,7 @@ name: readLike
 
 on:
   schedule:
-    - cron: '39 14 * * *'
+    - cron: '11 15 * * *'
   workflow_dispatch:
     inputs:
       run_time_minutes:

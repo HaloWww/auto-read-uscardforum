@@ -1,16 +1,15 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readerSource } from "../index.js";
 import { createRequire } from "node:module";
 import puppeteer from "puppeteer";
 import { startReader } from "./reader_session.js";
 
 let chrome;
 let browser;
-const sources = Object.fromEntries(["index.js", "index_likeUser.js"].map((name) => [
-  name, readFileSync(new URL(`../${name}`, import.meta.url), "utf8"),
-]));
+const sources = { readLike: readerSource(), likeUser: readerSource(true) };
 
 before(async () => {
   const executablePath = [process.env.PUPPETEER_EXECUTABLE_PATH,
@@ -58,7 +57,7 @@ async function readingState(page) {
 // scrolling, page navigations, pagination, and dispatched reaction clicks are
 // observed by the server while the unmodified production scripts run in Chrome.
 async function forum(t, {
-  script = "index.js", enabled = false, initialLikes = 0,
+  script = "readLike", enabled = false, initialLikes = 0,
   blockLoad = false, reactionDelay = 0, contentHeight = 950, expandAfter = 0,
 } = {}) {
   const state = { topics: [], scrolls: [], reactions: [], expansions: [], latestPages: [], searchPages: [], heldImages: 0 };
@@ -176,7 +175,7 @@ for (const script of Object.keys(sources)) {
       "disabling likes must not leave the browser idle", 18000);
     assert.equal(state.reactions.length, 0);
     assert.equal((await readingState(page)).read, "true");
-    if (script === "index.js") assert.ok(state.scrolls.some((event) => event.y > 0));
+    if (script === "readLike") assert.ok(state.scrolls.some((event) => event.y > 0));
     else assert.deepEqual(state.searchPages, [1, 2]);
     assert.deepEqual(errors, []);
   });
@@ -199,12 +198,12 @@ for (const script of Object.keys(sources)) {
 
   test(`${script}: reaction buttons rendered after startup are still considered`, { timeout: 20000 }, async (t) => {
     const { page, state, errors } = await forum(t, {
-      script, enabled: true, reactionDelay: script === "index.js" ? 3500 : 2500,
-      contentHeight: script === "index.js" ? 2000 : 950,
+      script, enabled: true, reactionDelay: script === "readLike" ? 3500 : 2500,
+      contentHeight: script === "readLike" ? 2000 : 950,
     });
     await until(() => state.reactions.length > 0,
       "reader never considered a reaction button that appeared after its first scan", 13000);
-    if (script === "index_likeUser.js") {
+    if (script === "likeUser") {
       await until(() => new Set(state.topics).size >= 3,
         "reaching the specific-user like limit stopped reading", 5000);
       assert.equal((await readingState(page)).read, "true");

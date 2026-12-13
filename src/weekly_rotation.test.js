@@ -212,3 +212,38 @@ test("invalid configuration is rejected before choosing any account", () => {
   assert.throws(() => planWeeklyRotation(accounts(6), { ...options(), random: () => 1 }), /随机数/);
   assert.throws(() => planWeeklyRotation(accounts(6), { ...options(), now: NaN }), /时间无效/);
 });
+
+test("an account matching the target is ineligible, and duplicate target accounts still invalidate the configuration", () => {
+  const self = { username: "  TARGET-user ", password: "fixture" };
+  const plan = planWeeklyRotation([self], options());
+  assert.equal(plan.total, 0);
+  assert.equal(plan.completed, 0);
+  assert.equal(plan.overdue, false);
+  assert.deepEqual(plan.excludedIndexes, [0]);
+  assert.deepEqual(plan.selectedAccounts, []);
+  assert.deepEqual(plan.state.accountIds, []);
+  assert.deepEqual(plan.state.completedIds, []);
+  assert.throws(() => planWeeklyRotation([self, ...accounts(1), { username: targetUser }], options()), /账号重复/);
+});
+
+test("migrating a saved weekly plan removes the target and keeps other completions and original configuration indexes", () => {
+  const [done, waiting] = accounts(2);
+  const self = { username: targetUser.toUpperCase(), password: "fixture" };
+  const configured = [done, self, waiting];
+  const [doneId, selfId, waitingId] = configured.map((account) => getRotationAccountId(account, origin));
+  const base = planWeeklyRotation([done, waiting], options()).state;
+  const saved = {
+    ...base, accountIds: [doneId, selfId, waitingId].sort(), completedIds: [doneId],
+    plans: { [base.startWeek]: [doneId, selfId, waitingId] },
+  };
+  const plan = planWeeklyRotation(configured, options(0, saved));
+  assert.equal(plan.completed, 1);
+  assert.equal(plan.total, 2);
+  assert.deepEqual(plan.excludedIndexes, [1]);
+  assert.deepEqual(plan.state.accountIds, [doneId, waitingId].sort());
+  assert.deepEqual(plan.state.completedIds, [doneId]);
+  assert.deepEqual(plan.state.plans[base.startWeek], [doneId, waitingId]);
+  assert.deepEqual(plan.selectedIndexes, [2]);
+  assert.strictEqual(plan.selectedAccounts[0], waiting);
+  assert.throws(() => markRotationCompleted(plan.state, [selfId]), /未安排/);
+});

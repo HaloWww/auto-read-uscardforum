@@ -15,10 +15,12 @@ jobs:
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: '20'
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
           cache: npm
       - run: npm ci
       - run: npm test

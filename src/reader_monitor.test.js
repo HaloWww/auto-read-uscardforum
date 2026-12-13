@@ -105,6 +105,16 @@ test("monitor samples persistent activity counters without Runtime console event
   assert.deepEqual(failures, []);
 });
 
+test("a verified state snapshot needs no second evaluation of a possibly different document", async () => {
+  const { page, monitor, clock, failures } = fixture({ verify: async (target) => target.state() });
+  page.counters.scrolls = 27;
+  monitor.start();
+  await clock.advance(60000);
+  assert.deepEqual(failures, []);
+  assert.equal(page.evaluations, 0);
+  assert.equal(monitor.stop().scrolls, 27);
+});
+
 test("sampling before a one-minute heartbeat captures short runs and repeated samples do not double count", async () => {
   const { page, monitor, clock, failures } = fixture();
   monitor.start();
@@ -333,4 +343,65 @@ test("an unresponsive page has a bounded check and fails instead of reporting ac
   assert.equal(failures.length, 1);
   assert.match(failures[0].message, /响应超时/);
   assert.equal(logs.filter((line) => line.includes("已运行")).length, 0);
+});
+
+test("a verification that ignores its timeout fails at the 15-second deadline", async () => {
+  const { monitor, page, clock, failures } = fixture({
+    verify: (target, timeout) => {
+      assert.equal(target, page);
+      assert.equal(timeout, 15000);
+      return new Promise(() => {});
+    },
+  });
+  monitor.start();
+  await clock.advance(74999);
+  assert.deepEqual(failures, []);
+  await clock.advance(1);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].message, /验证超时/);
+  assert.equal(page.evaluations, 0);
+  assert.equal(clock.pending(), 0);
+});
+
+for (const mode of ["heartbeat", "final sample"]) {
+  test(`stopping during ${mode} navigation verification does not launch a late state read`, async () => {
+    let finishVerification;
+    let calls = 0;
+    const { clock, page, monitor, failures } = fixture({ verify: () => {
+      calls++;
+      if (mode === "heartbeat" && calls === 1) return;
+      return new Promise((resolve) => { finishVerification = resolve; });
+    } });
+    page.evaluate = async () => {
+      page.evaluations++;
+      throw new Error("Execution context was destroyed");
+    };
+    monitor.start();
+    const sample = mode === "final sample" ? monitor.sample() : undefined;
+    await clock.advance(mode === "heartbeat" ? 60000 : 0);
+    assert.equal(typeof finishVerification, "function");
+    const result = monitor.stop();
+    if (sample) assert.deepEqual(await sample, result);
+    assert.equal(clock.pending(), 0);
+    finishVerification();
+    await clock.advance(60000);
+    assert.equal(page.evaluations, 1);
+    assert.equal(clock.pending(), 0);
+    assert.deepEqual(failures, []);
+  });
+}
+
+test("a verification transport error retains its original failure and prevents state sampling", async () => {
+  const error = new Error("transport disconnected");
+  let calls = 0;
+  const { monitor, page, clock, failures } = fixture({ verify: async () => {
+    calls++;
+    throw error;
+  } });
+  monitor.start();
+  await clock.advance(90000);
+  assert.equal(calls, 1);
+  assert.equal(page.evaluations, 0);
+  assert.deepEqual(failures, [error]);
+  assert.equal(clock.pending(), 0);
 });

@@ -10,13 +10,26 @@ permissions:
 
 jobs:
   update:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      HAS_PAT: ${{ secrets.PAT_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip schedule update when PAT_TOKEN is missing
+        if: env.HAS_PAT != 'true'
+        run: echo '::notice::PAT_TOKEN is not configured. The existing schedules remain active.'
+      - uses: actions/checkout@v6
+        if: env.HAS_PAT == 'true'
         with:
           token: ${{ secrets.PAT_TOKEN }}
+      - uses: actions/setup-node@v6
+        if: env.HAS_PAT == 'true'
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Randomize schedules (07:00–23:59 Asia/Shanghai)
+        if: env.HAS_PAT == 'true'
         shell: bash
         run: |
           node --input-type=module <<'JS'
@@ -39,10 +52,11 @@ jobs:
           console.log(`北京时间 ${hour}:${String(minute).padStart(2, '0')}`);
           JS
       - name: Commit schedules
+        if: env.HAS_PAT == 'true'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git add .github/workflows/cron_bypassCF.yaml .github/workflows/cron_bypassCF_likeUser.yaml
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m 'Randomize reading schedules'
+          git commit -m 'Randomize reading schedules [skip ci]'
           git push

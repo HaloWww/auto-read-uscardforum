@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { connect } from "puppeteer-real-browser";
+import { readerSource } from "./index.js";
 import { parseAccounts, positiveInteger } from "./src/accounts.js";
-import { loginDiscourse } from "./src/discourse_login.js";
+import { loginDiscourse, openForum } from "./src/discourse_login.js";
 import { runAccountBatches } from "./src/account_runner.js";
 import { getProxyConfig, getPuppeteerProxyArgs } from "./src/proxy_config.js";
 import { startReader, pauseLikes } from "./src/reader_session.js";
@@ -19,17 +20,29 @@ const maxConcurrentAccounts = positiveInteger(process.env.MAX_CONCURRENT_ACCOUNT
 const navigationTimeout = positiveInteger(process.env.NAV_TIMEOUT_MS, 60000, "NAV_TIMEOUT_MS");
 const loginUrl = new URL(process.env.WEBSITE || "https://www.uscardforum.com").origin;
 const autoLike = process.env.AUTO_LIKE !== "false";
-const specificUser = process.env.SPECIFIC_USER || "halowang";
+const specificUser = (process.env.SPECIFIC_USER || "halowang").trim();
 const likeSpecificUser = process.env.LIKE_SPECIFIC_USER === "true";
-const scriptName = likeSpecificUser ? "index_likeUser.js" : "index.js";
-const script = readFileSync(new URL(scriptName, import.meta.url), "utf8");
+const script = readerSource(likeSpecificUser);
 const proxyConfig = getProxyConfig();
 const activeBrowsers = new Set();
 const runtimeErrors = new Map();
 const monitors = new Map();
 const likeObservers = new Map();
-const confirmedAccounts = new Set();
+const closingBrowsers = new WeakMap();
+const readingStats = new WeakMap();
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+// Only pass aggregate counts and configuration numbers to the Actions summary.
+function report(line) {
+  console.log(line);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n\n`);
+    } catch {
+      console.warn("无法写入 Actions 摘要，请查看步骤日志");
+    }
+  }
+}
 
 for (const event of ["unhandledRejection", "uncaughtException"]) {
   process.on(event, (error) => {
@@ -59,8 +72,14 @@ async function notify(message) {
   console.warn("Telegram 通知发送失败");
 }
 
-async function closeBrowser(browser) {
-  if (!browser) return;
+function closeBrowser(browser) {
+  if (!browser) return Promise.resolve();
+  // A monitor failure and the batch deadline can close the same browser.
+  if (!closingBrowsers.has(browser)) closingBrowsers.set(browser, finishBrowser(browser));
+  return closingBrowsers.get(browser);
+}
+
+async function finishBrowser(browser) {
   const observer = likeObservers.get(browser);
   if (observer) {
     observer.stop();
@@ -74,8 +93,8 @@ async function closeBrowser(browser) {
     await monitor.sample().catch((error) => {
       if (!runtimeErrors.has(browser)) runtimeErrors.set(browser, error);
     });
-    monitor.stop();
-    const progress = monitor.summary();
+    const progress = monitor.stop();
+    readingStats.set(browser, progress);
     if (!runtimeErrors.has(browser) && (!progress.documents || progress.scrolls + progress.topicTransitions === 0)) {
       runtimeErrors.set(browser, new Error("运行期间没有确认到实际滚动或换帖"));
     }
@@ -100,7 +119,7 @@ async function closeBrowser(browser) {
 }
 
 async function launchAccount({ username, password }, index) {
-  const label = `账号 #${index + 1} (${username[0]}***)`;
+  const label = `账号 #${index + 1}`;
   let browser;
   let page;
   try {
@@ -130,7 +149,7 @@ async function launchAccount({ username, password }, index) {
       await targetPage.setExtraHTTPHeaders({ "accept-language": "en-US,en;q=0.9" });
     };
     await configurePage(page);
-    await page.goto(loginUrl, { waitUntil: "domcontentloaded" });
+    await openForum(page, loginUrl, navigationTimeout, () => console.warn(`${label}：首次访问首页超时，重试一次`));
     const challengeDeadline = Date.now() + 35000;
     while (/Just a moment|请稍候/.test(await page.title())) {
       if (Date.now() >= challengeDeadline) throw new Error("Cloudflare 验证超时");
@@ -138,7 +157,7 @@ async function launchAccount({ username, password }, index) {
     }
     await sleep(8000);
     await loginDiscourse(page, username, password, {
-      timeout: navigationTimeout,
+      timeout: navigationTimeout, origin: loginUrl,
       onRetry: (attempt, error) => console.warn(`${label}：登录重试 ${attempt}/2：${error.message}`),
     });
     console.log(`${label}：已验证当前用户菜单，登录成功`);
@@ -177,7 +196,6 @@ async function launchAccount({ username, password }, index) {
             onConfirmed: async () => {
               try {
                 await rotation.complete(accountId);
-                confirmedAccounts.add(accountId);
                 console.log(`${label}：服务端已确认给指定用户点赞，本周期完成记录已保存`);
               } catch (error) {
                 runtimeErrors.set(browser, error);
@@ -188,7 +206,7 @@ async function launchAccount({ username, password }, index) {
           }));
         }
       },
-      onRecovery: (error) => console.warn(`${label}：阅读页面会话失效，保留登录状态恢复一次：${error.message}`),
+      onRecovery: (error) => console.warn(`${label}：阅读初始化异常，保留当前会话重新打开页面一次：${error.message}`),
     });
     page = reader.page;
     console.log(`${label}：阅读脚本初始化成功`);
@@ -207,9 +225,11 @@ async function main() {
   if (likeSpecificUser) {
     const options = { origin: loginUrl, targetUser: specificUser };
     if (process.env.PREVIEW_LIKE_ROTATION === "true") {
-      console.log(`仅预览新四周轮换：配置 ${configuredAccounts.length} 个账号，不登录、不点赞、不保存进度`);
-      for (const plan of previewLikeRotation(configuredAccounts, options)) {
-        console.log(`第 ${plan.week} 周：${plan.selectedIndexes.length} 个账号，配置序号 ${plan.selectedIndexes.map((index) => index + 1).join(", ") || "无，全部休眠"}`);
+      const preview = previewLikeRotation(configuredAccounts, options);
+      const total = preview.flatMap((plan) => plan.selectedIndexes).length;
+      report(`仅预览新四周轮换：配置 ${configuredAccounts.length} 个账号，排除目标本人后 ${total} 个参与，不登录、不点赞、不保存进度`);
+      for (const plan of preview) {
+        report(`第 ${plan.week} 周：${plan.selectedIndexes.length} 个账号，配置序号 ${plan.selectedIndexes.map((index) => index + 1).join(", ") || "无，全部休眠"}`);
       }
       return;
     }
@@ -219,8 +239,10 @@ async function main() {
     }
     rotation = await prepareLikeRotation(configuredAccounts, { ...options, store: createRotationStore() });
     accounts = rotation.plan.selectedAccounts;
-    console.log(`四周轮换第 ${rotation.plan.weekIndex} 周：配置 ${configuredAccounts.length} 个账号，本周期已完成 ${rotation.plan.completed} 个，本次执行 ${accounts.length} 个，其他账号休眠`);
-    console.log(`本周执行的配置序号：${rotation.plan.selectedIndexes.map((index) => index + 1).join(", ") || "无"}`);
+    const { plan } = rotation;
+    const period = plan.overdue ? "四周轮换补跑" : `四周轮换第 ${plan.weekIndex} 周`;
+    report(`${period}：配置 ${configuredAccounts.length} 个账号，跳过目标本人 ${plan.excludedIndexes.length} 个，本周期已完成 ${plan.completed}/${plan.total}，本次执行 ${accounts.length} 个`);
+    report(`本周执行的配置序号：${plan.selectedIndexes.map((index) => index + 1).join(", ") || "无"}`);
     if (rotation.plan.overdue) console.warn("本周期仍有未完成账号，本次先补齐，不清空已有完成记录");
     if (!accounts.length) {
       console.log("本周没有待执行账号，不启动浏览器");
@@ -239,20 +261,23 @@ async function main() {
       launch: (account) => launchAccount(account, configuredAccounts.indexOf(account)), close: closeBrowser,
       onBatch: ({ startIndex, endIndex }) => console.log(`当前批次：${startIndex + 1} - ${endIndex}`),
     });
-    let failed = 0;
+    const failed = [];
     if (rotation) await rotation.flush();
     for (const result of results) {
-      let error = result.error || result.closeError || runtimeErrors.get(result.value);
-      if (!error && rotation && !confirmedAccounts.has(getRotationAccountId(result.account, loginUrl))) {
-        error = new Error("本次未确认给指定用户点赞成功，账号保留在未完成列表中");
-      }
-      if (error) {
-        failed++;
-        console.error(`账号 #${configuredAccounts.indexOf(result.account) + 1} 失败：${error.message}`);
+      const index = configuredAccounts.indexOf(result.account) + 1;
+      const error = result.error || result.closeError || runtimeErrors.get(result.value);
+      const unconfirmed = rotation && !rotation.state.completedIds.includes(getRotationAccountId(result.account, loginUrl));
+      if (error || unconfirmed) failed.push(index);
+      if (error) console.error(`账号 #${index} 失败：${error.message}`);
+      if (unconfirmed) {
+        const stats = readingStats.get(result.value);
+        const cause = !stats ? "未取得阅读统计" : stats.rateLimits ? "收到点赞限流响应"
+          : !stats.likeAttempts ? "未观察到点赞尝试" : "已尝试但未取得指定用户点赞确认";
+        report(`账号 #${index}：${cause}，保留在未完成列表中`);
       }
     }
-    console.log(`账号任务完成：${results.length - failed} 成功，${failed} 失败`);
-    if (failed) process.exitCode = 1;
+    report(`账号任务完成：${results.length - failed.length} 成功，${failed.length} 失败${failed.length ? "，失败序号 " + failed.join(", ") : ""}`);
+    if (failed.length) process.exitCode = 1;
   } catch (error) {
     console.error("账号任务失败：", error.message);
     process.exitCode = 1;

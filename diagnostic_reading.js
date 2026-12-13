@@ -1,14 +1,14 @@
-import { readFileSync } from "node:fs";
+import { readerSource } from "./index.js";
 import { connect } from "puppeteer-real-browser";
 import { parseAccounts } from "./src/accounts.js";
-import { loginDiscourse } from "./src/discourse_login.js";
+import { loginDiscourse, openForum } from "./src/discourse_login.js";
 import { startReader } from "./src/reader_session.js";
 import { getProxyConfig, getPuppeteerProxyArgs } from "./src/proxy_config.js";
 import { createReadingEvidence } from "./src/reading_evidence.js";
 
 const [account] = parseAccounts(process.env.USERNAMES, process.env.PASSWORDS);
 const origin = new URL(process.env.WEBSITE || "https://www.uscardforum.com").origin;
-const source = readFileSync(new URL("./index.js", import.meta.url), "utf8");
+const source = readerSource();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const proxy = getProxyConfig();
 let browser;
@@ -44,9 +44,9 @@ try {
   let page = connection.page;
   page.setDefaultNavigationTimeout(60000);
   await page.setExtraHTTPHeaders({ "accept-language": "en-US,en;q=0.9" });
-  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await openForum(page, origin);
   await sleep(8000);
-  await loginDiscourse(page, account.username, account.password);
+  await loginDiscourse(page, account.username, account.password, { origin });
   console.log("单账号登录验证成功");
   evidence = createReadingEvidence(page, account.username);
   const before = await evidence.snapshot();

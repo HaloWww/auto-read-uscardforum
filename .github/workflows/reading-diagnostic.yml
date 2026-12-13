@@ -14,21 +14,23 @@ jobs:
   verify:
     runs-on: windows-latest
     timeout-minutes: 10
-    env:
-      USERNAMES: ${{ secrets.USERNAMES }}
-      PASSWORDS: ${{ secrets.PASSWORDS }}
-      WEBSITE: ${{ secrets.WEBSITE || 'https://www.uscardforum.com' }}
-      PROXY_URL: ${{ secrets.PROXY_URL }}
-      PROXY_TYPE: ${{ secrets.PROXY_TYPE }}
-      PROXY_HOST: ${{ secrets.PROXY_HOST }}
-      PROXY_PORT: ${{ secrets.PROXY_PORT }}
-      PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
-      PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: '20'
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
           cache: npm
-      - run: npm ci --omit=dev
+      - run: npm ci --omit=dev --ignore-scripts
       - run: node diagnostic_reading.js
+        env:
+          USERNAMES: ${{ secrets.USERNAMES }}
+          PASSWORDS: ${{ secrets.PASSWORDS }}
+          WEBSITE: ${{ secrets.WEBSITE || 'https://www.uscardforum.com' }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PROXY_TYPE: ${{ secrets.PROXY_TYPE }}
+          PROXY_HOST: ${{ secrets.PROXY_HOST }}
+          PROXY_PORT: ${{ secrets.PROXY_PORT }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}

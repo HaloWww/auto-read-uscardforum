@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import puppeteer from "puppeteer";
-import { isLoggedIn, loginDiscourse } from "./discourse_login.js";
+import { isLoggedIn, loginDiscourse, openForum } from "./discourse_login.js";
 
 let browser;
 
@@ -99,6 +99,38 @@ async function forum(t, mode = "ajax", browserClient = browser) {
   return { state, page, url };
 }
 
+test("only the initial navigation timeout is retried, at most once", async () => {
+  const origin = "https://forum.test";
+  const timeout = Object.assign(new Error("Navigation timed out"), { name: "TimeoutError" });
+  for (const errors of [[timeout], [timeout, timeout], [new Error("closed")]]) {
+    let calls = 0;
+    const page = {
+      url: () => origin, isClosed: () => false,
+      async goto(url, options) {
+        assert.equal(url, origin);
+        assert.equal(options.timeout, 123);
+        const error = errors[calls++];
+        if (error) throw error;
+      },
+    };
+    if (errors.length === 1 && errors[0] === timeout) await openForum(page, origin, 123);
+    else await assert.rejects(openForum(page, origin, 123), errors.at(-1));
+    assert.equal(calls, errors[0] === timeout ? 2 : 1);
+  }
+});
+
+test("a login redirect to another site never receives credentials or triggers a retry", async (t) => {
+  const { page, state, url } = await forum(t);
+  const other = await forum(t);
+  const goto = page.goto.bind(page);
+  page.goto = () => goto(other.url + "/login");
+  await assert.rejects(loginDiscourse(page, "fixture", "secret", { origin: url }), { code: "LOGIN_ORIGIN_CHANGED" });
+  assert.equal(state.loginRequests, 0);
+  assert.equal(other.state.loginRequests, 1);
+  assert.deepEqual(other.state.submissions, []);
+  assert.equal(await page.$eval("#login-account-password", (input) => input.value), "stale password");
+});
+
 test("AJAX login submits once and succeeds without a navigation", async (t) => {
   const { page, state, url } = await forum(t);
   await loginDiscourse(page, "fixture-user", "fixture-password", { timeout: 3000 });
@@ -187,16 +219,15 @@ for (const mode of ["ajax", "navigation"]) {
     });
     const { page, state } = await forum(t, mode, patchedBrowser);
     t.after(() => patchedBrowser.disconnect());
-    let retries = 0;
     await loginDiscourse(page, "fixture-user", "fixture-password", {
-      timeout: 1500,
-      attempts: 2,
-      onRetry: () => { retries++; },
+      // Use the same per-operation budget as the other successful browser
+      // logins. A failure on the sole attempt must reach the test unchanged.
+      timeout: 3000,
+      attempts: 1,
     });
 
-    assert.equal(retries, 0, "successful authentication must be recognized on the first attempt");
     assert.equal(state.loginRequests, 1);
-    assert.equal(state.submissions.length, 1);
+    assert.deepEqual(state.submissions, [{ username: "fixture-user", password: "fixture-password" }]);
     assert.equal(await isLoggedIn(page), true);
   });
 }

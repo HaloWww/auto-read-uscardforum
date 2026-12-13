@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readerSource } from "../index.js";
 import { connect } from "puppeteer-real-browser";
 import { prepareLikeRotation } from "./like_rotation.js";
 import { getRotationAccountId } from "./weekly_rotation.js";
@@ -100,7 +101,7 @@ test("one real-browser fixture account is completed only after the production sc
   page.on("console", () => consoleEvents++);
   const observer = createSpecificLikeObserver(page, { origin, targetUser: "target", onConfirmed: () => rotation.complete(accountId) });
   t.after(() => observer.stop());
-  const source = readFileSync(new URL("../index_likeUser.js", import.meta.url), "utf8");
+  const source = readerSource(true);
   await startReader(page, { source, user: "target", enabled: true, topicUrl: `${origin}/t/topic/1/1`, timeout: 10000 });
   const deadline = Date.now() + 15000;
   while (!observer.confirmed && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));

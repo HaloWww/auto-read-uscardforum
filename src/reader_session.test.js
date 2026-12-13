@@ -200,11 +200,40 @@ test("ordinary configuration errors are reported without a recovery attempt", { 
   assert.equal(fixture.state.topicRequests, 0);
 });
 
+test("a transient missing user menu reopens one page without submitting credentials again", { timeout: 20000 }, async (t) => {
+  const fixture = await forum(t);
+  const errors = [];
+  const { page } = await startReader(fixture.page, {
+    source: `${source}
+      if (!localStorage.getItem("seen")) {
+        localStorage.setItem("seen", "true");
+        document.addEventListener("DOMContentLoaded", () => document.querySelector("#current-user")?.remove());
+      }`,
+    topicUrl: fixture.topicUrl, timeout: 1000,
+    onRecovery: (error) => errors.push(error),
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /未确认当前用户登录状态/);
+  assert.equal(fixture.state.topicRequests, 2);
+  await assertReader(page, fixture);
+});
+
+test("the reader does not start or store settings on a different site", { timeout: 20000 }, async (t) => {
+  const fixture = await forum(t);
+  const other = await forum(t);
+  const { page } = await startReader(fixture.page, { source, topicUrl: fixture.topicUrl, timeout: 3000 });
+  await page.goto(other.topicUrl, { waitUntil: "domcontentloaded" });
+  assert.equal(await page.evaluate(() => window.__autoInjected), undefined);
+  assert.equal(await page.evaluate(() => localStorage.getItem("specificUser")), null);
+});
+
 test("an injection marker alone cannot pass reading initialization", { timeout: 20000 }, async (t) => {
   const fixture = await forum(t);
   await assert.rejects(startReader(fixture.page, {
     source: "window.__autoInjected = true;", topicUrl: fixture.topicUrl, timeout: 400,
-  }), /未确认登录状态或阅读循环启动/);
+  }), /已登录但阅读循环未启动/);
+  assert.equal(fixture.state.topicRequests, 2);
+  assert.equal(fixture.state.submissions, 1);
 });
 
 test("a failed reading loop cannot pass initialization with a fresh heartbeat", { timeout: 20000 }, async (t) => {

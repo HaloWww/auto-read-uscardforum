@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { readerSource } from "../index.js";
 
-const scripts = ["index.js", "index_likeUser.js"];
+const scripts = ["readLike", "likeUser"];
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const response = (data = {}, status = 200, retryAfter = null) => ({
   ok: status >= 200 && status < 300, status,
   headers: { get: () => retryAfter }, json: async () => data,
 });
-const itemsFor = (script) => script === "index.js"
+const itemsFor = (script) => script === "readLike"
   ? { topic_list: { topics: [{ id: 123, posts_count: 5 }] } }
   : { posts: [{ topic_id: 123, post_number: 4 }] };
 const makeStorage = (initial = {}) => {
@@ -87,7 +87,7 @@ function browser(script, {
       return fetch ? fetch(requestUrl, options) : response();
     },
   });
-  const source = readFileSync(new URL(`../${script}`, import.meta.url), "utf8");
+  const source = readerSource(script === "likeUser");
   return {
     inject: () => vm.runInContext(source, context, { timeout: 1000 }),
     async advance(milliseconds) {
@@ -162,7 +162,7 @@ for (const script of scripts) {
     const { button, anchor } = reaction(() => clicks++);
     const page = browser(script, {
       height: 100000000,
-      querySelectorAll: () => visible ? [script === "index.js" ? button : anchor] : [],
+      querySelectorAll: () => visible ? [script === "readLike" ? button : anchor] : [],
     });
     page.localStorage.setItem("autoLikeEnabled", "true");
     page.inject();
@@ -181,12 +181,12 @@ for (const script of scripts) {
     const targets = Array.from({ length: 20 }, () => reaction(() => clicks++));
     const page = browser(script, {
       height: 100000000,
-      querySelectorAll: () => targets.map((item) => script === "index.js" ? item.button : item.anchor),
+      querySelectorAll: () => targets.map((item) => script === "readLike" ? item.button : item.anchor),
     });
     page.localStorage.setItem("autoLikeEnabled", "true");
     page.inject();
     await page.advance(60000);
-    assert.equal(clicks, script === "index.js" ? 9 : 1);
+    assert.equal(clicks, script === "readLike" ? 9 : 1);
     assert.equal(page.localStorage.getItem("autoLikeEnabled"), "false");
     assert.equal(page.localStorage.getItem("read"), "true");
     assert.ok(page.window.scrollY > 10000);
@@ -234,7 +234,7 @@ for (const script of scripts) {
     const deadline = Number(page.localStorage.getItem("autoReadRetryAfter"));
     await page.advance(deadline - page.now + 1000);
     assert.equal(page.requests.length, 2);
-    assert.equal(page.navigations[0], script === "index.js"
+    assert.equal(page.navigations[0], script === "readLike"
       ? "https://www.uscardforum.com/t/topic/123" : "https://www.uscardforum.com/t/topic/123/4");
     assert.deepEqual(page.errors, []);
   });
@@ -282,7 +282,7 @@ for (const script of scripts) {
 test("random likes can be cancelled after queueing and before dispatch", async () => {
   let clicks = 0;
   const { button } = reaction(() => clicks++);
-  const page = browser("index.js", { height: 100000000, querySelectorAll: () => [button] });
+  const page = browser("readLike", { height: 100000000, querySelectorAll: () => [button] });
   page.localStorage.setItem("autoLikeEnabled", "true");
   page.inject();
   page.localStorage.setItem("autoLikeEnabled", "false");
@@ -294,7 +294,7 @@ test("random likes can be cancelled after queueing and before dispatch", async (
 test("specific-user likes recheck cancellation after target lookup", async () => {
   let clicks = 0;
   const { anchor } = reaction(() => clicks++);
-  const page = browser("index_likeUser.js", { height: 100000000, querySelectorAll: () => {
+  const page = browser("likeUser", { height: 100000000, querySelectorAll: () => {
     page.localStorage.setItem("autoLikeEnabled", "false");
     return [anchor];
   } });
@@ -307,7 +307,7 @@ test("specific-user likes recheck cancellation after target lookup", async () =>
 test("specific-user likes never dispatch on an unrelated seed topic", async () => {
   let clicks = 0;
   const { anchor } = reaction(() => clicks++);
-  const page = browser("index_likeUser.js", { target: false, querySelectorAll: () => [anchor] });
+  const page = browser("likeUser", { target: false, querySelectorAll: () => [anchor] });
   page.localStorage.setItem("autoLikeEnabled", "true");
   page.inject();
   await page.advance(10000);
@@ -320,7 +320,7 @@ test("specific-user post numbers are matched exactly, without confusing #1 and #
   let wrong = 0;
   const one = reaction(() => right++, 1);
   const ten = reaction(() => wrong++, 10);
-  const page = browser("index_likeUser.js", {
+  const page = browser("likeUser", {
     height: 100000000, querySelectorAll: () => [ten.anchor, one.anchor],
     url: "https://www.uscardforum.com/t/topic/438315",
   });
@@ -339,7 +339,7 @@ for (const script of scripts) {
     await page.advance(10000);
     assert.equal(page.requests.length, 2);
     assert.equal(page.navigations.length, 1);
-    assert.equal(page.localStorage.getItem(script === "index.js" ? "topicList" : "specificUserPostList"), "[]");
+    assert.equal(page.localStorage.getItem(script === "readLike" ? "topicList" : "specificUserPostList"), "[]");
     assert.deepEqual(page.errors, []);
   });
 
@@ -353,7 +353,7 @@ for (const script of scripts) {
 }
 
 test("latest topics skip large threads but stop after the pagination bound", async () => {
-  const page = browser("index.js", { fetch: (url) => {
+  const page = browser("readLike", { fetch: (url) => {
     const id = Number(new URL(url).searchParams.get("page")) + 1;
     return response({ topic_list: { topics: [{ id, posts_count: 9999 }] } });
   } });
@@ -370,11 +370,11 @@ for (const script of scripts) {
     let clicks = 0;
     const { button, anchor } = reaction(() => clicks++);
     const first = browser(script, {
-      height: 1000, querySelectorAll: () => [script === "index.js" ? button : anchor],
+      height: 1000, querySelectorAll: () => [script === "readLike" ? button : anchor],
     });
     first.localStorage.setItem("autoLikeEnabled", "true");
-    first.localStorage.setItem(script === "index.js" ? "topicList" : "specificUserPostList",
-      JSON.stringify([script === "index.js" ? { id: 123 } : { topic_id: 123, post_number: 4 }]));
+    first.localStorage.setItem(script === "readLike" ? "topicList" : "specificUserPostList",
+      JSON.stringify([script === "readLike" ? { id: 123 } : { topic_id: 123, post_number: 4 }]));
     first.inject();
     await first.advance(5000);
     assert.equal(clicks, 1);

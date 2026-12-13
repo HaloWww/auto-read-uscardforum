@@ -1,4 +1,4 @@
-import { verifyReader } from "./reader_session.js";
+import { readReaderState, verifyReader } from "./reader_session.js";
 
 export function createReaderMonitor({
   label, browser, getPage, onFailure, intervalMillis = 60000,
@@ -11,6 +11,7 @@ export function createReaderMonitor({
   };
   const attached = new Map();
   const evaluationTimers = new Map();
+  const pageTimeout = 15000;
   let startedAt;
   let stoppedAt;
   let timer;
@@ -31,9 +32,9 @@ export function createReaderMonitor({
     running = false;
     stoppedAt ??= now();
     if (timer !== undefined) cancel(timer);
-    for (const [timeout, abort] of evaluationTimers) {
+    for (const [timeout, finish] of evaluationTimers) {
       cancel(timeout);
-      abort(new Error("阅读监控已停止"));
+      finish();
     }
     evaluationTimers.clear();
     for (const [page, listeners] of attached) {
@@ -69,26 +70,29 @@ export function createReaderMonitor({
     return api;
   }
 
-  async function readState(page) {
+  async function boundedPageRead(operation, timeoutMessage) {
+    if (stopped) return;
     let timeout;
     try {
-      return await Promise.race([
-        page.evaluate(() => ({
-          injected: window.__autoInjected === true,
-          read: localStorage.getItem("read"),
-          status: window.__autoReadStatus,
-        })),
-        new Promise((_, reject) => {
-          timeout = schedule(() => reject(new Error("阅读页面响应超时")), 15000);
-          evaluationTimers.set(timeout, reject);
-        }),
-      ]);
+      const deadline = new Promise((resolve, reject) => {
+        timeout = schedule(() => reject(new Error(timeoutMessage)), pageTimeout);
+        evaluationTimers.set(timeout, resolve);
+      });
+      return await Promise.race([deadline, operation()]);
     } finally {
       if (timeout !== undefined) {
         cancel(timeout);
         evaluationTimers.delete(timeout);
       }
     }
+  }
+
+  function readState(page) {
+    return boundedPageRead(() => readReaderState(page), "阅读页面响应超时");
+  }
+
+  function verifyPage(page) {
+    return boundedPageRead(() => verify(page, pageTimeout), "阅读页面验证超时");
   }
 
   function collect(state) {
@@ -111,8 +115,7 @@ export function createReaderMonitor({
     } catch (error) {
       if (stopped) return summary();
       if (!/execution context was destroyed|cannot find context|context.*not found|net::ERR_ABORTED/i.test(error.message)) throw error;
-      await verify(page, 15000);
-      state = await readState(page);
+      state = await verifyPage(page) ?? await readState(page);
     }
     if (!stopped && page === getPage()) collect(state);
     return summary();
@@ -136,18 +139,18 @@ export function createReaderMonitor({
       const page = getPage();
       if (!browser.connected) throw new Error("阅读浏览器连接已断开");
       if (!page || page.isClosed()) throw new Error("阅读页面已关闭");
-      await verify(page, 15000);
+      // Reuse the verified document's counters instead of issuing another
+      // browser command that may run on a different document after navigation.
+      let state = await verifyPage(page);
       if (!running) return;
-      let state;
       try {
-        state = await readState(page);
+        state ??= await readState(page);
       } catch (error) {
         if (!/execution context was destroyed|cannot find context|context.*not found|net::ERR_ABORTED/i.test(error.message)) throw error;
       }
       if (!running) return;
       if (!state?.injected || !state.status?.started) {
-        await verify(page, 15000);
-        state = await readState(page);
+        state = await verifyPage(page) ?? await readState(page);
       }
       if (!running) return;
       if (!browser.connected || page.isClosed()) throw new Error("阅读页面或浏览器已断开");

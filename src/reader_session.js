@@ -4,12 +4,12 @@ const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, mil
 const navigationChanged = (error) => /execution context was destroyed|cannot find context|context.*not found|net::ERR_ABORTED/i.test(error.message);
 const sessionClosed = (error) => /target closed|session closed|connection closed|frame.*detached|detached frame/i.test(error.message);
 
-export function injectReader(source, user, enabled) {
-  if (window.top !== window || window.__autoInjected) return;
+function injectReader(origin, user, enabled, start) {
+  if (window.top !== window || location.origin !== origin || window.__autoInjected) return;
   localStorage.setItem("read", "true");
   localStorage.setItem("specificUser", user);
   localStorage.setItem("autoLikeEnabled", String(enabled && localStorage.getItem("autoReadLikesPaused") !== "true"));
-  eval(source);
+  start();
 }
 
 export async function pauseLikes(page) {
@@ -29,24 +29,32 @@ export async function pauseLikes(page) {
 
 export async function verifyReader(page, timeout = 60000) {
   const deadline = Date.now() + timeout;
+  let authenticated = false;
   while (Date.now() < deadline) {
     if (page.isClosed()) throw new Error("Target closed during reading initialization");
     try {
-      if (await isLoggedIn(page)) {
-        const state = await page.evaluate(() => ({
-          started: window.__autoInjected === true && window.__autoReadStatus?.started === true &&
-            localStorage.getItem("read") === "true",
-          error: window.__autoReadStatus?.error,
-        }));
-        if (state.error) throw new Error(`阅读循环失败：${state.error}`);
-        if (state.started) return;
+      authenticated = await isLoggedIn(page);
+      if (authenticated) {
+        const state = await readReaderState(page);
+        if (state.status?.error) throw new Error(`阅读循环失败：${state.status.error}`);
+        if (state.injected && state.status?.started === true && state.read === "true") return state;
       }
     } catch (error) {
       if (!navigationChanged(error)) throw error;
     }
     await sleep(200);
   }
-  throw new Error("阅读初始化超时：未确认登录状态或阅读循环启动");
+  const error = new Error(`阅读初始化超时：${authenticated ? "已登录但阅读循环未启动" : "未确认当前用户登录状态"}`);
+  error.code = "READER_INIT_TIMEOUT";
+  throw error;
+}
+
+export function readReaderState(page) {
+  return page.evaluate(() => ({
+    injected: window.__autoInjected === true,
+    read: localStorage.getItem("read"),
+    status: window.__autoReadStatus,
+  }));
 }
 
 export async function startReader(page, {
@@ -55,6 +63,8 @@ export async function startReader(page, {
 }) {
   const browser = page.browser();
   const context = page.browserContext();
+  const origin = new URL(topicUrl).origin;
+  const preload = `(${injectReader.toString()})(${JSON.stringify(origin)},${JSON.stringify(user)},${JSON.stringify(enabled)},() => {\n${source}\n});`;
   let current = page;
   for (let attempt = 0; attempt < 2; attempt++) {
     let session;
@@ -67,19 +77,21 @@ export async function startReader(page, {
       // Register on the main target only and retain this session until close.
       session = await current.createCDPSession();
       await session.send("Page.enable");
-      const preload = `(${injectReader.toString()})(${JSON.stringify(source)},${JSON.stringify(user)},${JSON.stringify(enabled)});`;
       await session.send("Page.addScriptToEvaluateOnNewDocument", { source: preload });
       await current.goto(topicUrl, { waitUntil: "domcontentloaded", timeout }).catch((error) => {
         if (!navigationChanged(error)) throw error;
       });
-      await current.evaluate(injectReader, source, user, enabled).catch((error) => {
+      if (new URL(current.url()).origin !== origin) throw new Error("阅读页面已离开配置的论坛站点");
+      await current.evaluate(preload).catch((error) => {
         if (!navigationChanged(error)) throw error;
       });
       await verifyReader(current, timeout);
       return { page: current, session };
     } catch (error) {
       await session?.detach().catch(() => {});
-      if (attempt || !browser.connected || (!sessionClosed(error) && !navigationChanged(error))) throw error;
+      const recoverable = sessionClosed(error) || navigationChanged(error) ||
+        (error.code === "READER_INIT_TIMEOUT" && new URL(current.url()).origin === origin);
+      if (attempt || !browser.connected || !recoverable) throw error;
       onRecovery(error);
       // Keep the authenticated browser context and its cookies. A dead CDP
       // session can leave isClosed() false, so always obtain a fresh Page.

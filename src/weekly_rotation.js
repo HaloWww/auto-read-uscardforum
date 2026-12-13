@@ -72,10 +72,15 @@ export function planWeeklyRotation(accounts, {
   if (typeof targetUser !== "string" || !targetUser.trim()) throw new Error("特定点赞用户不能为空");
   if (typeof random !== "function") throw new Error("轮换随机函数无效");
   const normalizedOrigin = normalizeOrigin(origin);
-  const contextHash = digest(JSON.stringify([normalizedOrigin, targetUser.trim().toLowerCase()]));
+  // The v1 context already uses the same normalized identity as an account.
+  const contextHash = getRotationAccountId(targetUser, normalizedOrigin);
   const entries = accounts.map((account, index) => ({ account, index, id: getRotationAccountId(account, normalizedOrigin) }));
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   if (byId.size !== accounts.length) throw new Error("轮换账号重复，请检查 USERNAMES（用户名不区分大小写）");
+  // A user cannot like their own posts. Remove them before computing the
+  // quota and reconciling old plans, without renumbering the other accounts.
+  const self = byId.get(contextHash);
+  byId.delete(contextHash);
   const accountIds = [...byId.keys()].sort();
   const weekNumber = getShanghaiWeek(now);
   let state;
@@ -110,11 +115,11 @@ export function planWeeklyRotation(accounts, {
   }
 
   const elapsed = weekNumber - state.startWeek;
-  const overdue = elapsed >= 4;
   const weekIndex = Math.min(4, elapsed + 1);
   const weeksRemaining = Math.max(1, 4 - elapsed);
   const completed = new Set(state.completedIds);
   const pending = accountIds.filter((id) => !completed.has(id));
+  const overdue = elapsed >= 4 && pending.length > 0;
   const previousPlan = state.plans[String(weekNumber)];
   let plan;
   if (previousPlan) {
@@ -134,7 +139,8 @@ export function planWeeklyRotation(accounts, {
     state, selectedIds,
     selectedAccounts: selected.map((entry) => entry.account),
     selectedIndexes: selected.map((entry) => entry.index),
-    weekNumber, weekIndex, weeksRemaining, total: accounts.length,
+    excludedIndexes: self ? [self.index] : [],
+    weekNumber, weekIndex, weeksRemaining, total: accountIds.length,
     completed: completed.size, overdue, resetReason,
   };
 }

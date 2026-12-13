@@ -1,10 +1,9 @@
-(function () {
+function runReader(specific) {
   "use strict";
   if (window.__autoInjected) return;
   window.__autoInjected = true;
 
   function initialize() {
-    const specific = false;
     const baseUrl = window.location.origin;
     const specificUser = localStorage.getItem("specificUser") || "halowang";
     const queueKey = specific ? "specificUserPostList" : "topicList";
@@ -229,4 +228,8 @@
   // DOM readiness is enough. Ads or images can keep window.load pending forever.
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initialize, { once: true });
   else initialize();
-})();
+}
+
+export function readerSource(specific = false) {
+  return `(${runReader.toString()})(${specific ? "true" : "false"});`;
+}

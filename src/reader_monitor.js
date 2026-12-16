@@ -72,13 +72,22 @@ export function createReaderMonitor({
 
   async function boundedPageRead(operation, timeoutMessage) {
     if (stopped) return;
+    const controller = new AbortController();
     let timeout;
     try {
       const deadline = new Promise((resolve, reject) => {
-        timeout = schedule(() => reject(new Error(timeoutMessage)), pageTimeout);
-        evaluationTimers.set(timeout, resolve);
+        // Promise.race alone leaves the losing verification polling the page.
+        // Settle the deadline first so cancellation cannot obscure the cause.
+        timeout = schedule(() => {
+          reject(new Error(timeoutMessage()));
+          controller.abort();
+        }, pageTimeout);
+        evaluationTimers.set(timeout, () => {
+          resolve();
+          controller.abort();
+        });
       });
-      return await Promise.race([deadline, operation()]);
+      return await Promise.race([deadline, operation(controller.signal)]);
     } finally {
       if (timeout !== undefined) {
         cancel(timeout);
@@ -88,11 +97,19 @@ export function createReaderMonitor({
   }
 
   function readState(page) {
-    return boundedPageRead(() => readReaderState(page), "阅读页面响应超时");
+    return boundedPageRead(() => readReaderState(page), () => "阅读页面响应超时");
   }
 
   function verifyPage(page) {
-    return boundedPageRead(() => verify(page, pageTimeout), "阅读页面验证超时");
+    // Keep the existing hard deadline even when a browser call never settles.
+    // Report only fixed labels, never page content, URLs or raw exceptions.
+    let observation = "尚未收到页面响应";
+    return boundedPageRead(
+      (signal) => verify(page, pageTimeout, {
+        signal, observe: (label) => { observation = label; },
+      }),
+      () => `阅读页面验证超时（${pageTimeout}ms，${observation}）`,
+    );
   }
 
   function collect(state) {

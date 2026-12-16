@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { createReaderMonitor } from "./reader_monitor.js";
+import { verifyReader } from "./reader_session.js";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -362,6 +363,58 @@ test("a verification that ignores its timeout fails at the 15-second deadline", 
   assert.equal(page.evaluations, 0);
   assert.equal(clock.pending(), 0);
 });
+
+for (const [reason, expected] of [
+  ["no response", "尚未收到页面响应"],
+  ["pending status", "页面已响应，等待状态结果"],
+  ["not ready", "页面尚未就绪"],
+  ["navigation", "检查期间发生页面切换"],
+]) {
+  test(`a verification timeout reports only the last safe observation: ${reason}`, async () => {
+    const { monitor, page, clock, failures, logs } = fixture({ verify: verifyReader });
+    page.evaluate = async () => {
+      page.evaluations++;
+      if (reason === "no response") return new Promise(() => {});
+      if (reason === "pending status") return page.evaluations === 1 ? "success" : new Promise(() => {});
+      if (reason === "navigation") throw new Error("Execution context was destroyed: private text");
+      return "private text";
+    };
+    monitor.start();
+    await clock.advance(74999);
+    assert.deepEqual(failures, []);
+    await clock.advance(1);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].message, `阅读页面验证超时（15000ms，${expected}）`);
+    assert.equal(logs.some((line) => line.includes("已运行")), false);
+    assert.equal(clock.pending(), 0);
+  });
+}
+
+test("standalone verification keeps its own timeout and does not require a signal", async () => {
+  const page = { isClosed: () => false, evaluate: async () => false };
+  await assert.rejects(verifyReader(page, 50), { code: "READER_INIT_TIMEOUT" });
+});
+
+for (const mode of ["deadline", "stop"]) {
+  test(`a late browser response cannot start another command after ${mode}`, async () => {
+    const { monitor, page, clock, failures } = fixture({ verify: verifyReader });
+    let finish;
+    page.evaluate = () => {
+      page.evaluations++;
+      return new Promise((resolve) => { finish = resolve; });
+    };
+    monitor.start();
+    await clock.advance(60000);
+    assert.equal(page.evaluations, 1);
+    if (mode === "deadline") await clock.advance(15000);
+    else monitor.stop();
+    finish("success");
+    await flush();
+    assert.equal(page.evaluations, 1);
+    assert.equal(failures.length, mode === "deadline" ? 1 : 0);
+    assert.equal(clock.pending(), 0);
+  });
+}
 
 for (const mode of ["heartbeat", "final sample"]) {
   test(`stopping during ${mode} navigation verification does not launch a late state read`, async () => {

@@ -5,6 +5,8 @@ import { createReaderMonitor } from "./reader_monitor.js";
 import { verifyReader } from "./reader_session.js";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+const monitorEvents = (logs) => logs.filter((line) => line.startsWith("[reader-monitor] "))
+  .map((line) => JSON.parse(line.slice("[reader-monitor] ".length)));
 
 function fakeClock() {
   let current = 0;
@@ -179,6 +181,10 @@ test("stop removes listeners, freezes the summary and prevents later checks or d
   assert.deepEqual(monitor.stop(), result);
   assert.equal(page.evaluations, 1);
   assert.equal(logs.filter((line) => line.includes("阅读统计")).length, 1);
+  assert.deepEqual(monitorEvents(logs), [
+    { event: "started", timestampUtc: "1970-01-01T00:00:00.000Z", slot: 1, elapsedMillis: 0, checks: 0 },
+    { event: "stopped", timestampUtc: "1970-01-01T00:01:00.000Z", slot: 1, reason: "requested", elapsedMillis: 60000, checks: 1 },
+  ]);
 });
 
 test("checks never overlap when the page responds more slowly than the heartbeat interval", async () => {
@@ -344,10 +350,11 @@ test("an unresponsive page has a bounded check and fails instead of reporting ac
   assert.equal(failures.length, 1);
   assert.match(failures[0].message, /响应超时/);
   assert.equal(logs.filter((line) => line.includes("已运行")).length, 0);
+  assert.equal(monitorEvents(logs).at(-1).reason, "response_timeout");
 });
 
 test("a verification that ignores its timeout fails at the 15-second deadline", async () => {
-  const { monitor, page, clock, failures } = fixture({
+  const { monitor, page, clock, failures, logs } = fixture({
     verify: (target, timeout) => {
       assert.equal(target, page);
       assert.equal(timeout, 15000);
@@ -362,6 +369,26 @@ test("a verification that ignores its timeout fails at the 15-second deadline", 
   assert.match(failures[0].message, /验证超时/);
   assert.equal(page.evaluations, 0);
   assert.equal(clock.pending(), 0);
+  assert.deepEqual(monitorEvents(logs).at(-1), {
+    event: "stopped", timestampUtc: "1970-01-01T00:01:15.000Z", slot: 1,
+    reason: "verification_timeout", elapsedMillis: 75000, checks: 1, checkElapsedMillis: 15000,
+  });
+});
+
+test("structured failure logs exclude arbitrary labels and raw errors", async () => {
+  const { clock, monitor, logs } = fixture({
+    label: "untrusted label",
+    verify: async () => { throw new Error("sensitive runtime error"); },
+    onFailure: async () => { throw new Error("sensitive cleanup error"); },
+  });
+  monitor.start();
+  await clock.advance(60000);
+  const events = monitorEvents(logs);
+  assert.deepEqual(events.map(({ event, reason }) => [event, reason]), [
+    ["started", undefined], ["stopped", "check_error"], ["cleanup_failed", "failure_callback"],
+  ]);
+  assert.ok(events.every((event) => !("slot" in event)));
+  assert.doesNotMatch(JSON.stringify(events), /sensitive|untrusted/);
 });
 
 for (const [reason, expected] of [

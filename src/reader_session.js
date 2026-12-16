@@ -1,3 +1,4 @@
+import { setTimeout as waitForPoll } from "node:timers/promises";
 import { isLoggedIn } from "./discourse_login.js";
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -27,22 +28,28 @@ export async function pauseLikes(page) {
   }
 }
 
-export async function verifyReader(page, timeout = 60000) {
+export async function verifyReader(page, timeout = 60000, { signal, observe } = {}) {
   const deadline = Date.now() + timeout;
   let authenticated = false;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if (page.isClosed()) throw new Error("Target closed during reading initialization");
     try {
       authenticated = await isLoggedIn(page);
+      signal?.throwIfAborted();
       if (authenticated) {
+        observe?.("页面已响应，等待状态结果");
         const state = await readReaderState(page);
+        signal?.throwIfAborted();
         if (state.status?.error) throw new Error(`阅读循环失败：${state.status.error}`);
         if (state.injected && state.status?.started === true && state.read === "true") return state;
       }
+      observe?.("页面尚未就绪");
     } catch (error) {
       if (!navigationChanged(error)) throw error;
+      observe?.("检查期间发生页面切换");
     }
-    await sleep(200);
+    await waitForPoll(200, undefined, { signal });
   }
   const error = new Error(`阅读初始化超时：${authenticated ? "已登录但阅读循环未启动" : "未确认当前用户登录状态"}`);
   error.code = "READER_INIT_TIMEOUT";

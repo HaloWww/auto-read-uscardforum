@@ -1,5 +1,12 @@
 import { readReaderState, verifyReader } from "./reader_session.js";
 
+class MonitorDeadlineError extends Error {
+  constructor(message, reason) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
 export function createReaderMonitor({
   label, browser, getPage, onFailure, intervalMillis = 60000,
   log = console.log, now = Date.now,
@@ -11,6 +18,7 @@ export function createReaderMonitor({
   };
   const attached = new Map();
   const evaluationTimers = new Map();
+  const slot = /^账号 #([1-9]\d{0,5})$/.exec(label)?.[1];
   const pageTimeout = 15000;
   let startedAt;
   let stoppedAt;
@@ -27,7 +35,17 @@ export function createReaderMonitor({
     };
   }
 
-  function stop() {
+  // Emit only fixed event/reason values and primitive counters. In particular,
+  // never include an exception, page data, a URL, or an arbitrary account label.
+  function logEvent(event, { reason, checkElapsedMillis } = {}) {
+    const timestamp = event === "started" ? startedAt : event === "stopped" ? stoppedAt : now();
+    log(`[reader-monitor] ${JSON.stringify({
+      event, timestampUtc: new Date(timestamp).toISOString(), slot: slot && Number(slot), reason,
+      elapsedMillis: summary().elapsedMillis, checks: counts.checks, checkElapsedMillis,
+    })}`);
+  }
+
+  function stopWithReason(reason, checkElapsedMillis) {
     stopped = true;
     running = false;
     stoppedAt ??= now();
@@ -45,8 +63,13 @@ export function createReaderMonitor({
     if (!printed) {
       printed = true;
       log(`${label}：阅读统计 ${JSON.stringify(result)}`);
+      logEvent("stopped", { reason, checkElapsedMillis });
     }
     return result;
+  }
+
+  function stop() {
+    return stopWithReason("requested");
   }
 
   function attach(page) {
@@ -70,15 +93,24 @@ export function createReaderMonitor({
     return api;
   }
 
-  async function boundedPageRead(operation, timeoutMessage) {
+  async function boundedPageRead(operation, timeoutMessage, reason) {
     if (stopped) return;
+    const controller = new AbortController();
     let timeout;
     try {
       const deadline = new Promise((resolve, reject) => {
-        timeout = schedule(() => reject(new Error(timeoutMessage)), pageTimeout);
-        evaluationTimers.set(timeout, resolve);
+        // Promise.race alone leaves the losing verification polling the page.
+        // Settle the deadline first so cancellation cannot obscure the cause.
+        timeout = schedule(() => {
+          reject(new MonitorDeadlineError(timeoutMessage(), reason));
+          controller.abort();
+        }, pageTimeout);
+        evaluationTimers.set(timeout, () => {
+          resolve();
+          controller.abort();
+        });
       });
-      return await Promise.race([deadline, operation()]);
+      return await Promise.race([deadline, operation(controller.signal)]);
     } finally {
       if (timeout !== undefined) {
         cancel(timeout);
@@ -88,11 +120,20 @@ export function createReaderMonitor({
   }
 
   function readState(page) {
-    return boundedPageRead(() => readReaderState(page), "阅读页面响应超时");
+    return boundedPageRead(() => readReaderState(page), () => "阅读页面响应超时", "response_timeout");
   }
 
   function verifyPage(page) {
-    return boundedPageRead(() => verify(page, pageTimeout), "阅读页面验证超时");
+    // Keep the existing hard deadline even when a browser call never settles.
+    // Report only fixed labels, never page content, URLs or raw exceptions.
+    let observation = "尚未收到页面响应";
+    return boundedPageRead(
+      (signal) => verify(page, pageTimeout, {
+        signal, observe: (label) => { observation = label; },
+      }),
+      () => `阅读页面验证超时（${pageTimeout}ms，${observation}）`,
+      "verification_timeout",
+    );
   }
 
   function collect(state) {
@@ -121,19 +162,21 @@ export function createReaderMonitor({
     return summary();
   }
 
-  async function fail(error) {
+  async function fail(error, checkStartedAt) {
     if (failed || stopped) return;
     failed = true;
-    const result = stop();
+    const reason = error instanceof MonitorDeadlineError ? error.reason : "check_error";
+    const result = stopWithReason(reason, now() - checkStartedAt);
     try {
       await onFailure(error, result);
-    } catch (cleanupError) {
-      log(`${label}：监控故障处理失败：${cleanupError.message}`);
+    } catch {
+      logEvent("cleanup_failed", { reason: "failure_callback" });
     }
   }
 
   async function check() {
     if (!running) return;
+    const checkStartedAt = now();
     counts.checks++;
     try {
       const page = getPage();
@@ -171,7 +214,7 @@ export function createReaderMonitor({
       const minutes = Math.floor(summary().elapsedMillis / 60000);
       log(`${label}：已运行 ${minutes} 分钟，换页 ${counts.topicTransitions}，滚动 ${counts.scrolls}，点赞请求 ${counts.likeAttempts}，点赞 HTTP 2xx ${counts.likeAccepted}，状态 ${status.phase}`);
     } catch (error) {
-      await fail(error);
+      await fail(error, checkStartedAt);
     }
     if (running) timer = schedule(() => { void check(); }, intervalMillis);
   }
@@ -180,6 +223,7 @@ export function createReaderMonitor({
     if (running || stopped) return api;
     running = true;
     startedAt = now();
+    logEvent("started");
     timer = schedule(() => { void check(); }, intervalMillis);
     return api;
   }

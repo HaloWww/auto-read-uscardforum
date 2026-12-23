@@ -2,7 +2,7 @@ name: likeUser
 
 on:
   schedule:
-    - cron: '54 1 * * 6'
+    - cron: '58 14 * * 6'
   workflow_dispatch:
     inputs:
       run_time_minutes:
